@@ -1253,7 +1253,7 @@
       const dayKey=cell.kind==='overdue'?'overdue':cell.date;
       const completed=weekTasks(all,{completed:true}).filter(task=>cell.kind==='overdue'?weekStart>=currentWeek&&task.executionDate&&task.executionDate<currentWeek:task.executionDate===cell.date);
       const label=cell.kind==='overdue'?'ATRASADO':cell.title, dateText=cell.date?formatDate(cell.date,{day:'2-digit',month:'2-digit'}):'';
-      const items=[...cell.tasks.map(task=>({kind:'local',item:task})),...(cell.googleTasks||[]).map(item=>({kind:'google',item}))];
+      const items=[...cell.tasks.filter(isReminderTask).map(task=>({kind:'local',item:task})),...(cell.googleTasks||[]).map(item=>({kind:'google',item})),...cell.tasks.filter(task=>!isReminderTask(task)).map(task=>({kind:'local',item:task}))];
       const shownItems=viewMode==='mobile'?items.slice(0,3):items;
       const extraTaskCount=Math.max(0,items.length-shownItems.length);
       const cards=shownItems.map(entry=>entry.kind==='google'?plannerGoogleTaskCard(entry.item,googleTaskDate(entry.item)):taskCard(entry.item,{compact:true,late:Boolean(entry.item.executionDate&&entry.item.executionDate<todayKey()),linked:cell.kind==='overdue',draggable:true})).join('');
@@ -1937,7 +1937,8 @@
     if(eventLines)groups.push(`<section class="day-dialog-events" aria-label="Eventos do Google Calendar"><div class="planner-calendar-events">${eventLines}</div>${open.length||googleDayTasks.length?'<div class="planner-calendar-task-divider" role="separator" aria-label="Tarefas"></div>':''}</section>`);
     const mobileAdd=activeDayKind==='day'&&viewMode==='mobile'?`<button class="btn primary small day-dialog-mobile-add" id="dayDialogMobileAddBtn" type="button">＋ Tarefa</button>`:'';
     if(mobileAdd)groups.push(mobileAdd);
-    const dayCards=[...open.map(task=>taskCard(task,{canMove:true,late:lateMode||Boolean(task.executionDate&&task.executionDate<today),linked:lateMode,draggable:activeDayKind==='all-overdue'||!lateMode,dayActions:activeDayKind==='day',reprogram:lateMode})),...googleDayTasks.map(item=>plannerGoogleTaskCard(item,googleTaskDate(item)))];
+    const localDayCard=task=>taskCard(task,{canMove:true,late:lateMode||Boolean(task.executionDate&&task.executionDate<today),linked:lateMode,draggable:activeDayKind==='all-overdue'||!lateMode,dayActions:activeDayKind==='day',reprogram:lateMode});
+    const dayCards=[...open.filter(isReminderTask).map(localDayCard),...googleDayTasks.map(item=>plannerGoogleTaskCard(item,googleTaskDate(item))),...open.filter(task=>!isReminderTask(task)).map(localDayCard)];
     groups.push(dayCards.length?dayCards.join(''):'<div class="empty">Sem tarefas em aberto.</div>');
     const completedBlock=completed.length?`<details class="task-checklist-completed day-dialog-completed"><summary class="task-checklist-section-title">CONCLUÍDAS (${completed.length})</summary><div class="day-dialog-completed-list">${completed.map(task=>taskCard(task,{canMove:false})).join('')}</div></details>`:'';
     if(lateMode)groups.push(`<div class="day-dialog-overdue-footer">${completedBlock}<button class="btn ghost small day-dialog-overdue-close" id="closeDayDialogOverdue" type="button" aria-label="Fechar">✕</button></div>`);
