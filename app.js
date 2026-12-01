@@ -1237,6 +1237,20 @@
     if(save)saveUserSettings();
     if(currentPage==='tasks'){document.querySelectorAll('.nav-btn[data-page]').forEach(button=>{if(isDockButtonSelected(button,'tasks'))button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');});updateNavIndicator('tasks');}
   }
+  function replaceWeekGrid(markup) {
+    const grid=$('weekGrid'),sameWeek=grid.dataset.renderedWeek===weekStart;
+    const positions=sameWeek?Array.from(grid.querySelectorAll('.day-column')).map(column=>({key:column.dataset.kind==='overdue'?'overdue':column.dataset.date,top:column.querySelector('.day-task-list')?.scrollTop||0})):[];
+    const ancestors=[];if(sameWeek){for(let node=grid;node;node=node.parentElement)if(node.scrollTop||node.scrollLeft)ancestors.push([node,node.scrollTop,node.scrollLeft]);}
+    grid.innerHTML=markup;grid.dataset.renderedWeek=weekStart;
+    if(sameWeek){for(const column of grid.querySelectorAll('.day-column')){const key=column.dataset.kind==='overdue'?'overdue':column.dataset.date,saved=positions.find(item=>item.key===key),list=column.querySelector('.day-task-list');if(saved&&list)list.scrollTop=saved.top;}for(const [node,top,left] of ancestors){node.scrollTop=top;node.scrollLeft=left;}}
+  }
+  function replaceDayDialogList(markup) {
+    const list=$('dayDialogList'),sameDay=$('dayDialog').open&&list.dataset.renderedDay===`${activeDayKind}:${activeDayDate}`;
+    const top=sameDay?list.scrollTop:0,completedOpen=sameDay&&Boolean(list.querySelector('.day-dialog-completed')?.open);
+    list.innerHTML=markup;list.dataset.renderedDay=`${activeDayKind}:${activeDayDate}`;
+    const completed=list.querySelector('.day-dialog-completed');if(completed&&completedOpen)completed.open=true;
+    list.scrollTop=top;
+  }
   function renderTasks() {
     renderKanban();
     const all=visibleTasks('tasks'), open=weekTasks(all,{completed:false}), currentWeek=startOfWeek(todayKey());
@@ -1249,7 +1263,7 @@
       const date=addDays(weekStart,i);
       cells.push({kind:'day',title:DAY_LABELS[i],date,tasks:weekTasks(open,{date}).sort(taskOrder),googleTasks:googleTasksForDate(date),calendarEvents:getCalendarEventsForDate(date)});
     }
-    $('weekGrid').innerHTML=cells.map(cell=>{
+    const gridMarkup=cells.map(cell=>{
       const dayKey=cell.kind==='overdue'?'overdue':cell.date;
       const completed=weekTasks(all,{completed:true}).filter(task=>cell.kind==='overdue'?weekStart>=currentWeek&&task.executionDate&&task.executionDate<currentWeek:task.executionDate===cell.date);
       const label=cell.kind==='overdue'?'ATRASADO':cell.title, dateText=cell.date?formatDate(cell.date,{day:'2-digit',month:'2-digit'}):'';
@@ -1264,6 +1278,7 @@
       const extraParts=[];if(extraTaskCount>0)extraParts.push(`+${extraTaskCount} tarefas`);if(completed.length)extraParts.push(`${completed.length} concluídas`);const extra=extraParts.join(' • ');
       return `<section class="day-column${cell.date===todayKey()?' is-today':''}" data-kind="${cell.kind}"${cell.date?` data-date="${cell.date}"`:''} aria-label="${label}${dateText?` ${dateText}`:''}"><div class="day-head-row"><button class="day-heading-button" type="button" data-open-day="${dayKey}" aria-label="Abrir ${label}${dateText?` ${dateText}`:''}"><strong>${label}</strong>${dateText?`<time>${dateText}</time>`:''}<span class="day-count">${items.length}</span></button>${cell.date?`<button class="icon-btn day-add" type="button" data-add-date="${cell.date}" aria-label="Nova tarefa em ${cell.title} ${dateText}">＋</button>`:''}</div><div class="day-task-list" data-day-drop="${cell.date||''}">${calendarBlock}${cards||`<div class="day-empty">${empty}</div>`}</div>${veryOverdueCard}${extra?(viewMode==='mobile'?`<button class="day-extra-count" type="button" data-open-day="${escapeHTML(dayKey)}" aria-label="Abrir todas as tarefas de ${escapeHTML(label)}">${escapeHTML(extra)}</button>`:`<div class="day-extra-count">${escapeHTML(extra)}</div>`):''}</section>`;
     }).join('')+`<section class="week-drop-zone" aria-label="Ações de data"><h3>REPROGRAMAR</h3><button type="button" data-week-drop="remove-date" aria-label="Remover data de vencimento"><strong>REMOVER DATA</strong><span>Solte para tirar o vencimento</span></button><button type="button" data-week-drop="next-week" aria-label="Semana que vem"><strong>SEMANA QUE VEM</strong><span>Solte para próxima segunda</span></button><button type="button" data-week-drop="plan-date" aria-label="Planejar para outra data"><strong>PLANEJAR</strong><span>Solte para escolher uma data</span></button></section>`;
+    replaceWeekGrid(gridMarkup);
     const unplanned=weekTasks(all,{completed:false,unplanned:true}).sort(taskOrder), completed=weekTasks(all,{completed:true}).sort((a,b)=>String(b.completedAt).localeCompare(String(a.completedAt)));
     $('unplannedCount').textContent=String(unplanned.length); $('completedCount').textContent=String(completed.length);
     renderPlannerPanels(); renderPlannerUpcomingIncome(); renderFilterButton(); renderDialogLists();
@@ -1944,7 +1959,7 @@
     if(lateMode)groups.push(`<div class="day-dialog-overdue-footer">${completedBlock}<button class="btn ghost small day-dialog-overdue-close" id="closeDayDialogOverdue" type="button" aria-label="Fechar">✕</button></div>`);
     else if(completedBlock)groups.push(completedBlock);
     $('dayDialog').classList.toggle('is-overdue',lateMode);$('dayDialogOverdueTitle').hidden=!lateMode;
-    $('dayDialogList').innerHTML=groups.join('');
+    replaceDayDialogList(groups.join(''));
   }
   function renderDialogLists() { if ($('dayDialog')?.open) renderDayDialog(); }
   setInterval(()=>{if(!$('dayDialog')?.open)return;for(const node of $('dayDialog').querySelectorAll('[data-day-live-event]')){const raw=calendarEvents.find(item=>String(item.id)===node.dataset.dayLiveEvent),event=raw&&normalizeCalendarEvent(raw);if(event)node.textContent=dashboardCountdownLabel(event);}},1000);
