@@ -1019,6 +1019,8 @@
   function getKanbanState(task){return task.completedAt?'done':(['todo','doing','blocked'].includes(userSettings.taskKanbanStates?.[task.id])?userSettings.taskKanbanStates[task.id]:'todo');}
   function normalizedTaskTagName(task){return String(getTag(task?.tagId)?.name||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toLocaleUpperCase('pt-BR');}
   function isReminderTask(task){return Boolean(task&&(task.recurrence||['LEMBRETE','LEMBRETES'].includes(normalizedTaskTagName(task))));}
+  // The Semana planner is date-based, not a Kanban lane: recurring and reminder-tagged tasks belong here too.
+  function weekTasks(items,{date,completed,unplanned=false}={}){return items.filter(task=>!task.deletedAt&&(date===undefined||task.executionDate===date)&&(completed===undefined||Boolean(task.completedAt)===completed)&&(!unplanned||!task.executionDate));}
   function getReminderTag(){const active=tags.filter(tag=>!tag.deletedAt),name=tag=>tag.name.normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toLocaleUpperCase('pt-BR');return active.find(tag=>name(tag)==='LEMBRETES')||active.find(tag=>name(tag)==='LEMBRETE')||null;}
   function ensurePluralReminderTag(){
     const tag=tags.find(item=>!item.deletedAt&&item.name.normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toLocaleUpperCase('pt-BR')==='LEMBRETES');
@@ -1233,7 +1235,7 @@
   }
   function renderTasks() {
     renderKanban();
-    const all=visibleTasks('tasks'), open=all.filter(task=>!task.completedAt&&!isReminderTask(task)), currentWeek=startOfWeek(todayKey());
+    const all=visibleTasks('tasks'), open=weekTasks(all,{completed:false}), currentWeek=startOfWeek(todayKey());
     const allOverdue=weekStart>=currentWeek?sortOverdueTasks(open.filter(task=>task.executionDate&&task.executionDate<currentWeek)):[];
     const veryOverdue=allOverdue.filter(task=>task.executionDate<addDays(todayKey(),-7));
     const overdue=allOverdue.filter(task=>task.executionDate>=addDays(todayKey(),-7));
@@ -1241,11 +1243,11 @@
     const cells=[{kind:'overdue',title:'ATRASADO',date:'',tasks:overdue}];
     for (let i=0;i<7;i++) {
       const date=addDays(weekStart,i);
-      cells.push({kind:'day',title:DAY_LABELS[i],date,tasks:open.filter(task=>task.executionDate===date).sort(taskOrder),calendarEvents:getCalendarEventsForDate(date)});
+      cells.push({kind:'day',title:DAY_LABELS[i],date,tasks:weekTasks(open,{date}).sort(taskOrder),calendarEvents:getCalendarEventsForDate(date)});
     }
     $('weekGrid').innerHTML=cells.map(cell=>{
       const dayKey=cell.kind==='overdue'?'overdue':cell.date;
-      const completed=all.filter(task=>!isReminderTask(task)&&task.completedAt&&(cell.kind==='overdue'?weekStart>=currentWeek&&task.executionDate&&task.executionDate<currentWeek:task.executionDate===cell.date));
+      const completed=weekTasks(all,{completed:true}).filter(task=>cell.kind==='overdue'?weekStart>=currentWeek&&task.executionDate&&task.executionDate<currentWeek:task.executionDate===cell.date);
       const label=cell.kind==='overdue'?'ATRASADO':cell.title, dateText=cell.date?formatDate(cell.date,{day:'2-digit',month:'2-digit'}):'';
       const shownTasks=viewMode==='mobile'?cell.tasks.slice(0,3):cell.tasks;
       const extraTaskCount=Math.max(0,cell.tasks.length-shownTasks.length);
@@ -1257,13 +1259,13 @@
       const extraParts=[];if(extraTaskCount>0)extraParts.push(`+${extraTaskCount} tarefas`);if(completed.length)extraParts.push(`${completed.length} concluídas`);const extra=extraParts.join(' • ');
       return `<section class="day-column${cell.date===todayKey()?' is-today':''}" data-kind="${cell.kind}"${cell.date?` data-date="${cell.date}"`:''} aria-label="${label}${dateText?` ${dateText}`:''}"><div class="day-head-row"><button class="day-heading-button" type="button" data-open-day="${dayKey}" aria-label="Abrir ${label}${dateText?` ${dateText}`:''}"><strong>${label}</strong>${dateText?`<time>${dateText}</time>`:''}<span class="day-count">${cell.tasks.length}</span></button>${cell.date?`<button class="icon-btn day-add" type="button" data-add-date="${cell.date}" aria-label="Nova tarefa em ${cell.title} ${dateText}">＋</button>`:''}</div><div class="day-task-list" data-day-drop="${cell.date||''}">${calendarBlock}${cards||`<div class="day-empty">${empty}</div>`}</div>${veryOverdueCard}${extra?(viewMode==='mobile'?`<button class="day-extra-count" type="button" data-open-day="${escapeHTML(dayKey)}" aria-label="Abrir todas as tarefas de ${escapeHTML(label)}">${escapeHTML(extra)}</button>`:`<div class="day-extra-count">${escapeHTML(extra)}</div>`):''}</section>`;
     }).join('')+`<section class="week-drop-zone" aria-label="Ações de data"><h3>REPROGRAMAR</h3><button type="button" data-week-drop="remove-date" aria-label="Remover data de vencimento"><strong>REMOVER DATA</strong><span>Solte para tirar o vencimento</span></button><button type="button" data-week-drop="next-week" aria-label="Semana que vem"><strong>SEMANA QUE VEM</strong><span>Solte para próxima segunda</span></button><button type="button" data-week-drop="plan-date" aria-label="Planejar para outra data"><strong>PLANEJAR</strong><span>Solte para escolher uma data</span></button></section>`;
-    const unplanned=open.filter(task=>!task.executionDate).sort(taskOrder), completed=all.filter(task=>!isReminderTask(task)&&Boolean(task.completedAt)).sort((a,b)=>String(b.completedAt).localeCompare(String(a.completedAt)));
+    const unplanned=weekTasks(all,{completed:false,unplanned:true}).sort(taskOrder), completed=weekTasks(all,{completed:true}).sort((a,b)=>String(b.completedAt).localeCompare(String(a.completedAt)));
     $('unplannedCount').textContent=String(unplanned.length); $('completedCount').textContent=String(completed.length);
     renderPlannerPanels(); renderPlannerUpcomingIncome(); renderFilterButton(); renderDialogLists();
   }
   function renderPlannerPanels() {
-    const planning=visibleTasks('tasks').filter(task=>!isReminderTask(task)&&!task.completedAt&&!task.executionDate).sort(taskOrder);
-    const completed=visibleTasks('tasks').filter(task=>!isReminderTask(task)&&task.completedAt).sort((a,b)=>String(b.completedAt).localeCompare(String(a.completedAt)));
+    const all=visibleTasks('tasks'),planning=weekTasks(all,{completed:false,unplanned:true}).sort(taskOrder);
+    const completed=weekTasks(all,{completed:true}).sort((a,b)=>String(b.completedAt).localeCompare(String(a.completedAt)));
     $('planningPanel').hidden=expandedSection!=='planning'; $('completedPanel').hidden=expandedSection!=='completed';
     $('planningBtn').setAttribute('aria-expanded',String(expandedSection==='planning'));
     $('completedBtn').setAttribute('aria-expanded',String(expandedSection==='completed'));
@@ -1920,7 +1922,7 @@
   function renderDayDialog() {
     const hint=$('dayDialogHint');hint.hidden=activeDayKind==='day';hint.textContent=activeDayKind==='overdue'?'Só aparecem aqui tarefas atrasadas de semanas anteriores à semana em exibição; as desta semana ficam nos dias correspondentes.':activeDayKind==='very-overdue'?'Somente tarefas em aberto com data de execução há mais de 7 dias.':'Aqui aparecem todas as tarefas com data anterior a hoje.';
     const all=visibleTasks('tasks'),currentWeek=startOfWeek(todayKey()),today=todayKey();
-    const inDay=all.filter(task=>!isReminderTask(task)&&(activeDayKind==='overdue'?weekStart>=currentWeek&&task.executionDate&&task.executionDate<currentWeek:activeDayKind==='all-overdue'?task.executionDate&&task.executionDate<today:activeDayKind==='very-overdue'?task.executionDate&&task.executionDate<addDays(today,-7):task.executionDate===activeDayDate));
+    const inDay=activeDayKind==='day'?weekTasks(all,{date:activeDayDate}):all.filter(task=>activeDayKind==='overdue'?weekStart>=currentWeek&&task.executionDate&&task.executionDate<currentWeek:activeDayKind==='all-overdue'?task.executionDate&&task.executionDate<today:task.executionDate&&task.executionDate<addDays(today,-7));
     const open=inDay.filter(task=>!task.completedAt),completed=activeDayKind==='very-overdue'?[]:inDay.filter(task=>task.completedAt).sort((a,b)=>String(b.completedAt).localeCompare(String(a.completedAt)));
     if(activeDayKind==='all-overdue'||activeDayKind==='very-overdue')sortOverdueTasks(open);else open.sort(taskOrder);
     const lateMode=activeDayKind==='overdue'||activeDayKind==='all-overdue'||activeDayKind==='very-overdue';
