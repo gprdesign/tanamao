@@ -16,6 +16,7 @@
   const LOG_RANGE_KEY = 'tnm.weekly.logsRange.v1';
   const VIEW_MODE_KEY = 'tnm.weekly.layoutPreference.v1';
   const USER_SETTINGS_KEY = 'tnm.weekly.userSettings.v1';
+  const HOUSEHOLD_BILL_SCOPE_PREFIX = 'tnm.weekly.householdBills.v1.';
   const PRIVATE_VAULT_KEY = 'tnm.weekly.privateVault.v1';
   const PRIVATE_ROWS_KEY = 'tnm.weekly.privateRows.v1';
   const SESSION_KEY = 'naMinhaMao.supabase.session.v1';
@@ -36,6 +37,8 @@
   const PAGE_KEY = 'tnm.weekly.page.v1';
   const HOME_GALLERY_KEY = 'tnm.weekly.homeGallery.v2';
   const RESET_CUTOFF = '2026-10-18T14:27:00.000Z';
+  // The original built-in bills become initial values only when no list has ever been saved.
+  const DEFAULT_HOUSEHOLD_BILLS = [{id:'fut-terca',title:'Fut terça',day:7,amount:105.70},{id:'s24',title:'Parcela S24 — pai',day:10,amount:207,knownUntil:'2027-07-10'},{id:'zapia',title:'ZAPIA',day:20,amount:60},{id:'mei',title:'MEI',day:20,amount:87}];
   const DEFAULT_TAGS = [
     {id:'vida',name:'VIDA',color:'#73d6a2',createdAt:'2026-10-18T00:00:00.000Z',updatedAt:'2026-10-18T00:00:00.000Z'},
     {id:'trabalho',name:'TRABALHO',color:'#8bafff',createdAt:'2026-10-18T00:00:00.000Z',updatedAt:'2026-10-18T00:00:00.000Z'},
@@ -65,7 +68,13 @@
   let financeMonth = /^\d{4}-\d{2}$/.test(localStorage.getItem(FINANCE_MONTH_KEY)||'')?localStorage.getItem(FINANCE_MONTH_KEY):todayKey().slice(0,7);
   if(!Array.isArray(logs))logs=[];
   let logRange = ['7d','30d','12w','all'].includes(localStorage.getItem(LOG_RANGE_KEY))?localStorage.getItem(LOG_RANGE_KEY):'7d';
-  let userSettings = normalizeUserSettings(readStored(USER_SETTINGS_KEY,{calendarIds:[]}));
+  const storedUserSettings=readStored(USER_SETTINGS_KEY,{calendarIds:[]});
+  let userSettings = normalizeUserSettings(storedUserSettings);
+  if(!Object.prototype.hasOwnProperty.call(storedUserSettings&&typeof storedUserSettings==='object'?storedUserSettings:{},'householdBills'))localStorage.setItem(USER_SETTINGS_KEY,JSON.stringify(userSettings));
+  let unscopedHouseholdBillState={householdBills:normalizeHouseholdBills(userSettings.householdBills),householdBillCycles:normalizeUserSettings({householdBills:[],householdBillCycles:userSettings.householdBillCycles}).householdBillCycles,updatedAt:String(userSettings.householdBillsUpdatedAt||'1970-01-01T00:00:00.000Z')};
+  let householdBillScopeOwner='';
+  let householdBillScopeSnapshot=null;
+  let householdBillScopeReady=false;
   let privateVault = normalizePrivateVault(readStored(PRIVATE_VAULT_KEY,null));
   let privateCipherRows = readStored(PRIVATE_ROWS_KEY,[]);
   if(!Array.isArray(privateCipherRows))privateCipherRows=[];
@@ -100,6 +109,7 @@
   let dashboardCountdownTimer=null;
   let dashboardClockTimer=null;
   let session = readStored(SESSION_KEY,null);
+  if(session?.user?.id)activateHouseholdBillScope(session.user.id);
   const savedLayoutPreference=localStorage.getItem(VIEW_MODE_KEY);
   let layoutPreference=['auto','pc','mobile'].includes(savedLayoutPreference)?savedLayoutPreference:'auto';
   const compactViewportQuery=window.matchMedia('(max-width: 700px)');
@@ -477,8 +487,13 @@
     const raw=await crypto.subtle.decrypt({name:'AES-GCM',iv:base64ToBytes(iv)},key,base64ToBytes(ciphertext));
     return JSON.parse(new TextDecoder().decode(raw));
   }
+  function normalizeHouseholdBills(value) {
+    const rows=Array.isArray(value)?value:[],seen=new Set(),result=[];
+    for(const row of rows){const id=String(row?.id||'').trim(),title=String(row?.title||'').trim().slice(0,100),day=Number(row?.day),amount=Number(row?.amount);if(!/^[a-z0-9-]{1,40}$/i.test(id)||seen.has(id)||!title||!Number.isInteger(day)||day<1||day>31||!Number.isFinite(amount)||amount<=0||amount>1000000000)continue;seen.add(id);const bill={id,title,day,amount:Math.round(amount*100)/100};if(isDateKey(row?.knownUntil))bill.knownUntil=String(row.knownUntil);result.push(bill);}
+    return result;
+  }
   function normalizeUserSettings(value) {
-    const source=value&&typeof value==='object'?value:{},rawCycles=source.householdBillCycles&&typeof source.householdBillCycles==='object'&&!Array.isArray(source.householdBillCycles)?source.householdBillCycles:{},householdBillCycles={};
+    const source=value&&typeof value==='object'?value:{},householdBills=Object.prototype.hasOwnProperty.call(source,'householdBills')?normalizeHouseholdBills(source.householdBills):DEFAULT_HOUSEHOLD_BILLS.map(item=>({...item})),rawCycles=source.householdBillCycles&&typeof source.householdBillCycles==='object'&&!Array.isArray(source.householdBillCycles)?source.householdBillCycles:{},householdBillCycles={};
     for(const [month,states] of Object.entries(rawCycles)){
       if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)||!states||typeof states!=='object'||Array.isArray(states))continue;
       const normalized={};
@@ -495,7 +510,7 @@
     const theme=source.theme==='light'?'light':'dark',rawSavingsGoals=Array.isArray(source.savingsGoals)?source.savingsGoals:[],savingsGoals=rawSavingsGoals.map(item=>{const id=String(item?.id||''),name=String(item?.name||'').trim().slice(0,100),targetNumber=Number(item?.targetAmount),savedNumber=Number(item?.savedAmount);return id&&name&&Number.isFinite(targetNumber)&&targetNumber>0?{id,name,targetAmount:Math.round(targetNumber*100)/100,savedAmount:Number.isFinite(savedNumber)?Math.max(0,Math.round(savedNumber*100)/100):0,createdAt:String(item?.createdAt||''),updatedAt:String(item?.updatedAt||'')}:null;}).filter(Boolean).slice(0,100);
     const rawHabits=Array.isArray(source.plannerHabits)?source.plannerHabits:[],plannerHabits=rawHabits.map(item=>({id:String(item?.id||''),name:String(item?.name||'').trim().slice(0,80),doneDates:Array.isArray(item?.doneDates)?Array.from(new Set(item.doneDates.map(String).filter(isDateKey))):[]})).filter(item=>item.id&&item.name).slice(0,100);
     const rawBasecamp=Array.isArray(source.basecampMessages)?source.basecampMessages:[],basecampMessages=rawBasecamp.map(item=>{const text=String(item?.text||'').trim().slice(0,5000),createdAt=String(item?.createdAt||''),id=String(item?.id||'');return text&&id?{id,text,tagId:String(item?.tagId||''),createdAt,updatedAt:String(item?.updatedAt||createdAt)}:null;}).filter(Boolean).slice(0,100);
-    return {theme,calendarIds,calendarEventCompletions,calendarEventDismissals,driveFilesByItem,calendarIdsConfigured:Boolean(source.calendarIdsConfigured||calendarIds.length),dashboardPinnedEventId:String(source.dashboardPinnedEventId||'').slice(0,400),overdueTaskOrder:Array.isArray(source.overdueTaskOrder)?Array.from(new Set(source.overdueTaskOrder.map(String))):[],householdBillCycles,savingsGoals,plannerHabits,basecampMessages,taskKanbanStates:source.taskKanbanStates&&typeof source.taskKanbanStates==='object'&&!Array.isArray(source.taskKanbanStates)?source.taskKanbanStates:{},kanbanSortBy:source.kanbanSortBy&&typeof source.kanbanSortBy==='object'&&!Array.isArray(source.kanbanSortBy)?Object.fromEntries(Object.entries(source.kanbanSortBy).filter(([key,value])=>['myday','todo','doing','blocked','done','events','reminders'].includes(key)&&['manual','date','title','created'].includes(value))):{},kanbanManualOrderBy:source.kanbanManualOrderBy&&typeof source.kanbanManualOrderBy==='object'&&!Array.isArray(source.kanbanManualOrderBy)?Object.fromEntries(Object.entries(source.kanbanManualOrderBy).filter(([key,ids])=>(['myday','todo','doing','blocked','done','reminders'].includes(key)||key.startsWith('todo:'))&&Array.isArray(ids)).map(([key,ids])=>[key,Array.from(new Set(ids.map(String)))])):{},workFolders:Array.isArray(source.workFolders)?source.workFolders.map((item,index)=>({id:String(item?.id||''),name:String(item?.name||'').trim().slice(0,80),sortOrder:Number.isFinite(Number(item?.sortOrder))?Number(item.sortOrder):index,createdAt:String(item?.createdAt||''),updatedAt:String(item?.updatedAt||'')})).filter(item=>item.id&&item.name).slice(0,300):[],taskWorkFolderIds:source.taskWorkFolderIds&&typeof source.taskWorkFolderIds==='object'&&!Array.isArray(source.taskWorkFolderIds)?Object.fromEntries(Object.entries(source.taskWorkFolderIds).map(([taskId,folderId])=>[String(taskId),String(folderId)]).filter(([,folderId])=>folderId)):{},taskTagIds:source.taskTagIds&&typeof source.taskTagIds==='object'&&!Array.isArray(source.taskTagIds)?Object.fromEntries(Object.entries(source.taskTagIds).map(([id,ids])=>[String(id),Array.isArray(ids)?Array.from(new Set(ids.map(String).filter(Boolean))):[]]).filter(([,ids])=>ids.length)):{},archivedNoteIds:Array.isArray(source.archivedNoteIds)?Array.from(new Set(source.archivedNoteIds.map(String).filter(Boolean))).slice(0,10000):[],googleTaskMigrationMap:source.googleTaskMigrationMap&&typeof source.googleTaskMigrationMap==='object'&&!Array.isArray(source.googleTaskMigrationMap)?source.googleTaskMigrationMap:{},taskKanbanBlockers:source.taskKanbanBlockers&&typeof source.taskKanbanBlockers==='object'&&!Array.isArray(source.taskKanbanBlockers)?source.taskKanbanBlockers:{},myDayTaskIds:Array.isArray(source.myDayTaskIds)?Array.from(new Set(source.myDayTaskIds.map(String).filter(Boolean))).slice(0,500):[],kanbanCollapsedColumns:Array.isArray(source.kanbanCollapsedColumns)?Array.from(new Set(source.kanbanCollapsedColumns.map(String).filter(key=>['todo','doing','blocked','events','reminders','done'].includes(key)))):[],kanbanDoneMobileExpanded:Boolean(source.kanbanDoneMobileExpanded),plannerSubpage:'kanban',timezone:'America/Sao_Paulo',updatedAt:String(source.updatedAt||source.updated_at||'1970-01-01T00:00:00.000Z')};
+    return {theme,calendarIds,calendarEventCompletions,calendarEventDismissals,driveFilesByItem,calendarIdsConfigured:Boolean(source.calendarIdsConfigured||calendarIds.length),dashboardPinnedEventId:String(source.dashboardPinnedEventId||'').slice(0,400),overdueTaskOrder:Array.isArray(source.overdueTaskOrder)?Array.from(new Set(source.overdueTaskOrder.map(String))):[],householdBillCycles,householdBills,householdBillsUpdatedAt:String(source.householdBillsUpdatedAt||'1970-01-01T00:00:00.000Z'),savingsGoals,plannerHabits,basecampMessages,taskKanbanStates:source.taskKanbanStates&&typeof source.taskKanbanStates==='object'&&!Array.isArray(source.taskKanbanStates)?source.taskKanbanStates:{},kanbanSortBy:source.kanbanSortBy&&typeof source.kanbanSortBy==='object'&&!Array.isArray(source.kanbanSortBy)?Object.fromEntries(Object.entries(source.kanbanSortBy).filter(([key,value])=>['myday','todo','doing','blocked','done','events','reminders'].includes(key)&&['manual','date','title','created'].includes(value))):{},kanbanManualOrderBy:source.kanbanManualOrderBy&&typeof source.kanbanManualOrderBy==='object'&&!Array.isArray(source.kanbanManualOrderBy)?Object.fromEntries(Object.entries(source.kanbanManualOrderBy).filter(([key,ids])=>(['myday','todo','doing','blocked','done','reminders'].includes(key)||key.startsWith('todo:'))&&Array.isArray(ids)).map(([key,ids])=>[key,Array.from(new Set(ids.map(String)))])):{},workFolders:Array.isArray(source.workFolders)?source.workFolders.map((item,index)=>({id:String(item?.id||''),name:String(item?.name||'').trim().slice(0,80),sortOrder:Number.isFinite(Number(item?.sortOrder))?Number(item.sortOrder):index,createdAt:String(item?.createdAt||''),updatedAt:String(item?.updatedAt||'')})).filter(item=>item.id&&item.name).slice(0,300):[],taskWorkFolderIds:source.taskWorkFolderIds&&typeof source.taskWorkFolderIds==='object'&&!Array.isArray(source.taskWorkFolderIds)?Object.fromEntries(Object.entries(source.taskWorkFolderIds).map(([taskId,folderId])=>[String(taskId),String(folderId)]).filter(([,folderId])=>folderId)):{},taskTagIds:source.taskTagIds&&typeof source.taskTagIds==='object'&&!Array.isArray(source.taskTagIds)?Object.fromEntries(Object.entries(source.taskTagIds).map(([id,ids])=>[String(id),Array.isArray(ids)?Array.from(new Set(ids.map(String).filter(Boolean))):[]]).filter(([,ids])=>ids.length)):{},archivedNoteIds:Array.isArray(source.archivedNoteIds)?Array.from(new Set(source.archivedNoteIds.map(String).filter(Boolean))).slice(0,10000):[],googleTaskMigrationMap:source.googleTaskMigrationMap&&typeof source.googleTaskMigrationMap==='object'&&!Array.isArray(source.googleTaskMigrationMap)?source.googleTaskMigrationMap:{},taskKanbanBlockers:source.taskKanbanBlockers&&typeof source.taskKanbanBlockers==='object'&&!Array.isArray(source.taskKanbanBlockers)?source.taskKanbanBlockers:{},myDayTaskIds:Array.isArray(source.myDayTaskIds)?Array.from(new Set(source.myDayTaskIds.map(String).filter(Boolean))).slice(0,500):[],kanbanCollapsedColumns:Array.isArray(source.kanbanCollapsedColumns)?Array.from(new Set(source.kanbanCollapsedColumns.map(String).filter(key=>['todo','doing','blocked','events','reminders','done'].includes(key)))):[],kanbanDoneMobileExpanded:Boolean(source.kanbanDoneMobileExpanded),plannerSubpage:'kanban',timezone:'America/Sao_Paulo',updatedAt:String(source.updatedAt||source.updated_at||'1970-01-01T00:00:00.000Z')};
   }
   function normalizePrivateVault(value) {
     if(!value||typeof value!=='object'||!value.salt||!value.verifierIv||!value.verifierCiphertext)return null;
@@ -584,9 +599,73 @@
     localStorage.setItem(FINANCE_KEY,JSON.stringify(finances));createAutomaticBackup(false);renderFinancePage();renderHome();renderDashboard();
     if(schedule)scheduleSync();
   }
-  function saveUserSettings(schedule=true) {
-    userSettings=normalizeUserSettings({...userSettings,updatedAt:nowISO()});applyTheme();
-    localStorage.setItem(USER_SETTINGS_KEY,JSON.stringify(userSettings));renderHome();renderDashboard();
+  function householdBillScopeKey(ownerId) { return `${HOUSEHOLD_BILL_SCOPE_PREFIX}${encodeURIComponent(String(ownerId))}`; }
+  function readHouseholdBillScope(ownerId) {
+    try {
+      const stored=JSON.parse(localStorage.getItem(householdBillScopeKey(ownerId))||'null');
+      if(!stored||stored.ownerId!==String(ownerId))return null;
+      const normalized=normalizeUserSettings({householdBills:stored.householdBills,householdBillCycles:stored.householdBillCycles,householdBillsUpdatedAt:stored.updatedAt});
+      return {ownerId:String(ownerId),householdBills:normalized.householdBills,householdBillCycles:normalized.householdBillCycles,updatedAt:normalized.householdBillsUpdatedAt};
+    } catch { return null; }
+  }
+  function persistHouseholdBillScope(ownerId=session?.user?.id) {
+    const owner=String(ownerId||'');if(!owner||owner!==householdBillScopeOwner)return false;
+    const normalized=normalizeUserSettings(userSettings),snapshot={ownerId:owner,householdBills:normalized.householdBills,householdBillCycles:normalized.householdBillCycles,updatedAt:normalized.householdBillsUpdatedAt};
+    localStorage.setItem(householdBillScopeKey(owner),JSON.stringify(snapshot));householdBillScopeSnapshot=snapshot;return true;
+  }
+  function activateHouseholdBillScope(ownerId=session?.user?.id) {
+    const owner=String(ownerId||'');if(owner===householdBillScopeOwner)return;
+    if(householdBillScopeOwner)persistHouseholdBillScope(householdBillScopeOwner);
+    householdBillScopeOwner=owner;householdBillScopeSnapshot=owner?readHouseholdBillScope(owner):null;householdBillScopeReady=!owner;
+    const source=owner?(householdBillScopeSnapshot||{householdBills:[],householdBillCycles:{},updatedAt:'1970-01-01T00:00:00.000Z'}):unscopedHouseholdBillState;
+    userSettings=normalizeUserSettings({...userSettings,householdBills:source.householdBills,householdBillCycles:source.householdBillCycles,householdBillsUpdatedAt:source.updatedAt});
+  }
+  function applyRemoteHouseholdBillScope(remoteRow) {
+    const owner=String(session?.user?.id||'');if(!owner||owner!==householdBillScopeOwner)throw new Error('Isolamento local das contas fixas não está pronto.');
+    if(remoteRow&&String(remoteRow.owner_id)!==owner)throw new Error('A linha remota não pertence à conta ativa.');
+    const remoteData=remoteRow?.data&&typeof remoteRow.data==='object'&&!Array.isArray(remoteRow.data)?remoteRow.data:{},remoteHasBills=Boolean(remoteRow&&Object.prototype.hasOwnProperty.call(remoteData,'householdBills'));
+    const remoteUpdatedAt=String(remoteData.householdBillsUpdatedAt||remoteRow?.updated_at||remoteData.updatedAt||'1970-01-01T00:00:00.000Z'),local=householdBillScopeSnapshot||readHouseholdBillScope(owner);
+    let chosen=null;
+    if(local&&(!remoteHasBills||(Date.parse(local.updatedAt)||0)>=(Date.parse(remoteUpdatedAt)||0)))chosen=local;
+    else if(remoteHasBills){const remote=normalizeUserSettings(remoteData);chosen={ownerId:owner,householdBills:remote.householdBills,householdBillCycles:remote.householdBillCycles,updatedAt:remoteUpdatedAt};}
+    else {
+      // Legacy releases stored payment history in the owner's remote settings,
+      // while the list itself was built into the app. Keep both on first migration.
+      const legacy=normalizeUserSettings(remoteData);
+      chosen={ownerId:owner,householdBills:DEFAULT_HOUSEHOLD_BILLS.map(bill=>({...bill})),householdBillCycles:legacy.householdBillCycles,updatedAt:'1970-01-01T00:00:00.000Z'};
+    }
+    userSettings=normalizeUserSettings({...userSettings,householdBills:chosen.householdBills,householdBillCycles:chosen.householdBillCycles,householdBillsUpdatedAt:chosen.updatedAt});
+    householdBillScopeSnapshot=chosen;persistHouseholdBillScope(owner);householdBillScopeReady=true;
+  }
+  function reconcileHouseholdBillsForCloudSync(remoteRow) {
+    applyRemoteHouseholdBillScope(remoteRow);
+    return userSettings;
+  }
+  // Reconcile the per-list version before building the settings payload; update existing rows conditionally, never by blind upsert.
+  function settingsWriteRequest(remoteRow,ownerId=session?.user?.id) {
+    const owner=String(ownerId||'');
+    if(!owner||owner!==householdBillScopeOwner)throw new Error('Isolamento local das configurações não está pronto.');
+    if(remoteRow){
+      if(String(remoteRow.owner_id)!==owner)throw new Error('A linha remota não pertence à conta ativa.');
+      const remoteUpdatedAt=String(remoteRow.updated_at||'');
+      if(!remoteUpdatedAt||!Number.isFinite(Date.parse(remoteUpdatedAt)))throw new Error('A versão remota das configurações não permite uma gravação condicional segura.');
+      return {path:`nmm_user_settings?owner_id=eq.${encodeURIComponent(owner)}&planner_version=eq.1&updated_at=eq.${encodeURIComponent(remoteUpdatedAt)}`,method:'PATCH',headers:{Prefer:'return=representation'}};
+    }
+    return {path:'nmm_user_settings?on_conflict=owner_id',method:'POST',headers:{Prefer:'resolution=ignore-duplicates,return=representation'}};
+  }
+  function persistUserSettingsLocal() {
+    if(session?.user?.id){
+      if(String(session.user.id)!==householdBillScopeOwner)return false;
+      persistHouseholdBillScope(session.user.id);
+      localStorage.setItem(USER_SETTINGS_KEY,JSON.stringify({...userSettings,householdBills:unscopedHouseholdBillState.householdBills,householdBillCycles:unscopedHouseholdBillState.householdBillCycles,householdBillsUpdatedAt:unscopedHouseholdBillState.updatedAt}));
+      return true;
+    }
+    unscopedHouseholdBillState={householdBills:normalizeHouseholdBills(userSettings.householdBills),householdBillCycles:normalizeUserSettings({householdBills:[],householdBillCycles:userSettings.householdBillCycles}).householdBillCycles,updatedAt:String(userSettings.householdBillsUpdatedAt||'1970-01-01T00:00:00.000Z')};
+    localStorage.setItem(USER_SETTINGS_KEY,JSON.stringify(userSettings));return true;
+  }
+  function saveUserSettings(schedule=true,householdBillsChanged=false) {
+    const updatedAt=nowISO();userSettings=normalizeUserSettings({...userSettings,...(householdBillsChanged?{householdBillsUpdatedAt:updatedAt}:{}),updatedAt});applyTheme();
+    persistUserSettingsLocal();renderHome();renderDashboard();
     if(schedule)scheduleSync();
   }
   function persistPrivateVault(schedule=true) {
@@ -644,7 +723,7 @@
   async function privateFilename(row){if(!privateCryptoKey)throw new Error('Desbloqueie o cofre antes de abrir anexos privados.');const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:base64ToBytes(row.nameIv)},privateCryptoKey,base64ToBytes(row.nameCiphertext));return new TextDecoder().decode(plain)}
   function driveList(scope,id){const root=document.querySelector(`[data-attachment-scope="${scope}"]`),list=root?.querySelector('[data-drive-list]');if(!list)return;if(!id){list.innerHTML='<p class="drive-attachment-empty">Salve o item primeiro para anexar arquivos.</p>';return;}const rows=driveRows(scope,id);list.innerHTML=rows.length?rows.map(row=>`<div class="drive-attachment-row"><a href="#" data-drive-open="${escapeHTML(row.id)}" data-drive-scope="${scope}" data-drive-record="${escapeHTML(id)}">${escapeHTML(scope==='private'?'🔒 Arquivo privado':row.name)}</a><span class="drive-attachment-actions"><button class="btn small" type="button" data-drive-download="${escapeHTML(row.id)}" data-drive-scope="${scope}" data-drive-record="${escapeHTML(id)}">Baixar</button><button class="btn ghost small" type="button" data-drive-remove="${escapeHTML(row.id)}" data-drive-scope="${scope}" data-drive-record="${escapeHTML(id)}" aria-label="Remover arquivo">×</button></span></div>`).join(''):'<p class="drive-attachment-empty">Nenhum arquivo anexado.</p>';}
   async function renderDriveAttachments(scope,id){const root=document.querySelector(`[data-attachment-scope="${scope}"]`);if(!root)return;const list=root.querySelector('[data-drive-list]'),status=root.querySelector('.drive-upload-status');if(!id){driveList(scope,'');if(status)status.textContent='';return;}const rows=driveRows(scope,id);if(scope==='private'){if(rows.length&&!privateCryptoKey){list.innerHTML='<p class="drive-attachment-empty">Desbloqueie o cofre para ver os arquivos privados.</p>';if(status)status.textContent=`${rows.length} arquivo(s) anexado(s).`;return;}try{for(const row of rows)await privateFilename(row);}catch(error){list.innerHTML=`<p class="drive-attachment-empty">${escapeHTML(error.message)}</p>`;if(status)status.textContent=`${rows.length} arquivo(s) anexado(s).`;return;}}driveList(scope,id);if(status)status.textContent=`${rows.length} arquivo(s) anexado(s).`;}
-  async function persistDriveMetadata(){userSettings.updatedAt=nowISO();localStorage.setItem(USER_SETTINGS_KEY,JSON.stringify(userSettings));if(session?.user?.id){scheduleSync();const ok=await syncCloudAndWait();if(!ok)throw new Error('O TNM não confirmou a sincronização do vínculo do anexo; tentará novamente.');}}
+  async function persistDriveMetadata(){userSettings.updatedAt=nowISO();persistUserSettingsLocal();if(session?.user?.id){scheduleSync();const ok=await syncCloudAndWait();if(!ok)throw new Error('O TNM não confirmou a sincronização do vínculo do anexo; tentará novamente.');}}
   async function encryptPrivateFile(file){if(!privateCryptoKey)throw new Error('Desbloqueie o cofre para anexar arquivos privados.');if(file.size>25*1024*1024)throw new Error('Anexos privados têm limite de 25 MB.');const iv=crypto.getRandomValues(new Uint8Array(12)),data=new Uint8Array(await file.arrayBuffer()),ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv},privateCryptoKey,data),nameIv=crypto.getRandomValues(new Uint8Array(12)),nameCiphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv:nameIv},privateCryptoKey,new TextEncoder().encode(file.name));return {blob:new Blob([ciphertext],{type:'application/octet-stream'}),nameIv:bytesToBase64(nameIv),nameCiphertext:bytesToBase64(nameCiphertext),dataIv:bytesToBase64(iv)};}
   async function uploadDrive(scope,input,filesOverride=null){if(driveBusy)return;const recordId=driveItemId(scope);if(!recordId){showToast('Salve o item antes de anexar.');if(input)input.value='';return;}if(scope==='private'&&!privateCryptoKey){showToast('Desbloqueie o cofre privado antes de anexar.');if(input)input.value='';return;}if(!driveAuthorized()){connectDriveAccount();showToast('Conecte a conta do Drive nas Configurações e selecione o arquivo novamente.',5000);if(input)input.value='';return;}const files=Array.from(filesOverride||input?.files||[]),root=input?.closest('.drive-attachments')||document.querySelector(`[data-attachment-scope="${scope}"]`),status=root?.querySelector('.drive-upload-status'),key=driveScopeKey(scope,recordId);driveBusy=true;try{const parent=await driveFolder();for(const file of files){if(file.size>(scope==='private'?25:50)*1024*1024)throw new Error(`${file.name}: o limite é ${scope==='private'?25:50} MB.`);if(status)status.textContent=`Enviando ${file.name}…`;const encrypted=scope==='private'?await encryptPrivateFile(file):null,content=encrypted?.blob||file,driveMeta={name:scope==='private'?`${crypto.randomUUID()}.tnm-private`:file.name,parents:[parent],description:scope==='private'?'TNM private encrypted attachment':`TNM attachment ${scope} ${recordId}`},boundary=`tnm_${crypto.randomUUID().replace(/-/g,'')}`,body=new Blob([`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(driveMeta)}\r\n--${boundary}\r\nContent-Type: ${scope==='private'?'application/octet-stream':file.type||'application/octet-stream'}\r\n\r\n`,content,`\r\n--${boundary}--`]),uploadUrl='https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size',response=await fetch(uploadUrl,{method:'POST',headers:{Authorization:`Bearer ${driveAccessToken}`,'Content-Type':`multipart/related; boundary=${boundary}`},body});let uploaded={};try{uploaded=await response.json()}catch{}if(!response.ok||!uploaded.id)throw new Error(uploaded.error?.message||`O Drive não confirmou ${file.name}.`);const row={id:uploaded.id,name:scope==='private'?'Arquivo privado':file.name,mimeType:scope==='private'?(file.type||'application/octet-stream'):(uploaded.mimeType||file.type||'application/octet-stream'),size:file.size,createdAt:nowISO(),...(encrypted?{encrypted:true,nameIv:encrypted.nameIv,nameCiphertext:encrypted.nameCiphertext,dataIv:encrypted.dataIv}:{})};if(scope==='private'){const note=privateNotes.find(item=>item.id===recordId);if(!note)throw new Error('A nota privada foi bloqueada durante o envio.');note.driveFiles=[...(note.driveFiles||[]),row];if(!await savePrivateNote({preventDefault(){}},false))throw new Error('Não consegui salvar o anexo dentro da nota criptografada.')}else{userSettings.driveFilesByItem={...(userSettings.driveFilesByItem||{}),[key]:[...(userSettings.driveFilesByItem?.[key]||[]),row].slice(0,50)};await persistDriveMetadata();}}await renderDriveAttachments(scope,recordId);}catch(error){if(status)status.textContent=error.message;showToast(`Falha no anexo: ${error.message}`,6000);}finally{driveBusy=false;if(input)input.value='';}}
   let drivePreviewUrl='';
@@ -1332,7 +1411,7 @@
     for(const event of calendarEvents.map(normalizeCalendarEvent).filter(Boolean)){const day=event.allDay?event.startAt.slice(0,10):dateKey(new Date(event.startAt)),date=globalSearchDate(day),time=event.allDay?'Dia todo':calendarEventTimeLabel(event);add('Eventos','Evento',{title:event.title,meta:[date,time,event.location].filter(Boolean).join(' · ')},[event.title,date,day,time,event.location,event.url],'','calendar',day);}
     for(const tag of tags.filter(item=>item&&!item.deletedAt)){const linkedTasks=tasks.filter(task=>!task.deletedAt&&task.tagId===tag.id).length;add('Tags','Tag',{title:tag.name,meta:`${linkedTasks} tarefa${linkedTasks===1?'':'s'}`},[tag.name,tag.id,tag.color],`Cor ${tag.color}`);}
     for(const item of (userSettings.basecampMessages||[]).filter(row=>row&&!row.deletedAt)){const tag=tags.find(value=>value.id===item.tagId&&!value.deletedAt);add('Message Board','Registro',{title:String(item.text||'').slice(0,180),meta:[globalSearchDate(item.createdAt),tag?.name||'Sem tag'].filter(Boolean).join(' · ')},[item.text,tag?.name,item.createdAt],'');}
-    for(const bill of HOUSEHOLD_BILLS){const state=currentHouseholdBillStates()[bill.id],amount=financeMoney(bill.amount);add('Caixinhas','Conta configurada',{title:bill.title,meta:[`Dia ${String(bill.day).padStart(2,'0')}`,amount,state?.paid?'Paga':'Não marcada como paga'].join(' · ')},[bill.title,amount,bill.day,'conta caixinha',state?.paid?'paga':'']);}
+    for(const bill of userSettings.householdBills){const state=currentHouseholdBillStates()[bill.id],amount=financeMoney(bill.amount);add('Caixinhas','Conta configurada',{title:bill.title,meta:[`Dia ${String(bill.day).padStart(2,'0')}`,amount,state?.paid?'Paga':'Não marcada como paga'].join(' · ')},[bill.title,amount,bill.day,'conta caixinha',state?.paid?'paga':'']);}
     for(const rows of groups.values())rows.sort((a,b)=>a.title.localeCompare(b.title,'pt-BR'));
     return groups;
   }
@@ -1509,12 +1588,11 @@
     const target=new Date(today.getFullYear(),today.getMonth(),5,12);if(today.getDate()>5)target.setMonth(target.getMonth()+1);
     return dateKey(target);
   }
-  const HOUSEHOLD_BILLS=[{id:'fut-terca',title:'Fut terça',day:7,amount:105.70},{id:'s24',title:'Parcela S24 — pai',day:10,amount:207,knownUntil:'2027-07-10'},{id:'zapia',title:'ZAPIA',day:20,amount:60},{id:'mei',title:'MEI',day:20,amount:87}];
   function householdBillCycleKey() { return todayKey().slice(0,7); }
   function currentHouseholdBillStates() { return userSettings.householdBillCycles?.[householdBillCycleKey()]||{}; }
   function saveHouseholdBillState(billId,state) {
     const month=householdBillCycleKey(),cycles=userSettings.householdBillCycles||{},current=cycles[month]||{};
-    userSettings.householdBillCycles={...cycles,[month]:{...current,[billId]:{paid:Boolean(state.paid),deductedAmount:Math.max(0,Math.round((Number(state.deductedAmount)||0)*100)/100),paidAt:String(state.paidAt||'')}}};saveUserSettings();
+    userSettings.householdBillCycles={...cycles,[month]:{...current,[billId]:{paid:Boolean(state.paid),deductedAmount:Math.max(0,Math.round((Number(state.deductedAmount)||0)*100)/100),paidAt:String(state.paidAt||'')}}};saveUserSettings(true,true);
   }
   function setHouseholdCashboxAmount(amount) {
     const now=nowISO(),value=Math.max(0,Math.round((Number(amount)||0)*100)/100);
@@ -1522,9 +1600,9 @@
   }
   function renderHouseholdBuckets() {
     const grid=$('householdBucketsGrid'),monthNode=$('householdBucketsMonth');if(!grid||!monthNode)return;
-    const today=todayKey(),month=householdBillCycleKey(),monthDate=dateAtNoon(`${month}-01`),states=currentHouseholdBillStates(),s24Task=tasks.find(task=>!task.deletedAt&&String(task.title||'').toLocaleLowerCase('pt-BR').includes('s24')&&task.recurrence?.frequency==='monthly'),fallback=HOUSEHOLD_BILLS.find(bill=>bill.id==='s24').knownUntil,s24Until=isDateKey(s24Task?.recurrence?.until)?s24Task.recurrence.until:fallback;
+    const today=todayKey(),month=householdBillCycleKey(),monthDate=dateAtNoon(`${month}-01`),states=currentHouseholdBillStates(),s24Task=tasks.find(task=>!task.deletedAt&&String(task.title||'').toLocaleLowerCase('pt-BR').includes('s24')&&task.recurrence?.frequency==='monthly'),fallback=userSettings.householdBills.find(bill=>bill.id==='s24')?.knownUntil,s24Until=isDateKey(s24Task?.recurrence?.until)?s24Task.recurrence.until:fallback;
     monthNode.textContent=(monthDate?monthDate.toLocaleDateString('pt-BR',{month:'long',year:'numeric'}):month).toLocaleUpperCase('pt-BR');
-    const bills=HOUSEHOLD_BILLS.filter(bill=>bill.id!=='s24'||today<=s24Until).map(bill=>({...bill,until:bill.id==='s24'?s24Until:null})).sort((a,b)=>a.day-b.day),cashbox=Math.max(0,Number(financeState.cashboxAmount)||0),goals=userSettings.savingsGoals||[],goalSavings=goals.reduce((sum,goal)=>sum+Math.max(0,Number(goal.savedAmount)||0),0);
+    const bills=userSettings.householdBills.filter(bill=>bill.id!=='s24'||!s24Until||today<=s24Until).map(bill=>({...bill,until:bill.id==='s24'?s24Until:null})).sort((a,b)=>a.day-b.day),cashbox=Math.max(0,Number(financeState.cashboxAmount)||0),goals=userSettings.savingsGoals||[],goalSavings=goals.reduce((sum,goal)=>sum+Math.max(0,Number(goal.savedAmount)||0),0);
     const fixedBillsMissing=Math.max(0,bills.filter(bill=>!states[bill.id]?.paid).reduce((sum,bill)=>sum+bill.amount,0)-cashbox),goalMissing=goals.reduce((sum,goal)=>sum+Math.max(0,(Number(goal.targetAmount)||0)-(Number(goal.savedAmount)||0)),0);
     $('householdBucketsSavedBills').textContent=financeMoney(cashbox);$('householdBucketsSavedGoals').textContent=financeMoney(goalSavings);$('householdBucketsSaved').textContent=financeMoney(cashbox+goalSavings);
     $('householdBucketsMissingBills').textContent=financeMoney(fixedBillsMissing);$('householdBucketsMissingGoals').textContent=financeMoney(goalMissing);$('householdBucketsMissing').textContent=financeMoney(fixedBillsMissing+goalMissing);
@@ -1534,21 +1612,33 @@
       if(!paid)available=Math.max(0,available-funded);
       const missing=Math.max(0,bill.amount-funded),percent=paid?100:bill.amount?Math.min(100,funded/bill.amount*100):0,complete=paid||missing===0;
       const dueLabel=`Vence dia ${String(bill.day).padStart(2,'0')}`,untilLabel=bill.until?`Última parcela: ${dateAtNoon(bill.until)?.toLocaleDateString('pt-BR')||bill.until}`:'',detailLeft=paid?'Paga':`${financeMoney(funded)} reservados`,detailRight=paid?(deducted?`${financeMoney(deducted)} descontados`:'Saldo preservado'):missing?`Faltam ${financeMoney(missing)}`:'Completo';
-      return `<article class="household-bucket${complete?' complete':''}${paid?' is-paid':''}"><div class="household-bucket-head"><div><h4>${escapeHTML(bill.title)}</h4><span>${dueLabel}</span></div><strong>${escapeHTML(financeMoney(bill.amount))}</strong></div>${untilLabel?`<small class="household-bucket-until">${escapeHTML(untilLabel)}</small>`:''}<div class="household-bucket-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(percent)}" aria-label="${escapeHTML(bill.title)}: ${Math.round(percent)}% ${paid?'pago':'reservado'}"><span style="width:${percent.toFixed(2)}%"></span></div><div class="household-bucket-details"><span>${escapeHTML(detailLeft)}</span><b>${escapeHTML(detailRight)}</b></div><strong class="household-bucket-mobile-amount">${escapeHTML(financeMoney(bill.amount))}</strong><button class="household-bucket-toggle${paid?' is-paid':''}" type="button" data-household-bill-toggle="${escapeHTML(bill.id)}" aria-pressed="${paid}">${paid?'Marcar não paga':'Marcar paga'}</button></article>`;
+      return `<article class="household-bucket${complete?' complete':''}${paid?' is-paid':''}"><div class="household-bucket-head"><div><h4>${escapeHTML(bill.title)}</h4><span>${dueLabel}</span></div><strong>${escapeHTML(financeMoney(bill.amount))}</strong></div>${untilLabel?`<small class="household-bucket-until">${escapeHTML(untilLabel)}</small>`:''}<div class="household-bucket-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(percent)}" aria-label="${escapeHTML(bill.title)}: ${Math.round(percent)}% ${paid?'pago':'reservado'}"><span style="width:${percent.toFixed(2)}%"></span></div><div class="household-bucket-details"><span>${escapeHTML(detailLeft)}</span><b>${escapeHTML(detailRight)}</b></div><strong class="household-bucket-mobile-amount">${escapeHTML(financeMoney(bill.amount))}</strong><div class="household-bill-actions"><button class="household-bucket-toggle${paid?' is-paid':''}" type="button" data-household-bill-toggle="${escapeHTML(bill.id)}" aria-pressed="${paid}">${paid?'Marcar não paga':'Marcar paga'}</button><button class="btn small" type="button" data-household-bill-edit="${escapeHTML(bill.id)}" aria-label="Editar ${escapeHTML(bill.title)}">Editar</button><button class="btn small danger" type="button" data-household-bill-delete="${escapeHTML(bill.id)}" aria-label="Excluir ${escapeHTML(bill.title)}">Excluir</button></div></article>`;
     }).join('');
     grid.insertAdjacentHTML('beforeend',goals.map(goal=>{const saved=Math.max(0,Number(goal.savedAmount)||0),missing=Math.max(0,goal.targetAmount-saved),percent=goal.targetAmount?Math.min(100,Math.round(saved/goal.targetAmount*100)):0;return `<article class="household-bucket savings-goal${missing===0?' complete':''}" data-savings-goal="${escapeHTML(goal.id)}"><div class="household-bucket-head"><div><h4>${escapeHTML(goal.name)}</h4><span>Meta de economia</span></div><strong>${escapeHTML(financeMoney(goal.targetAmount))}</strong></div><div class="household-bucket-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-label="${escapeHTML(goal.name)}: ${percent}% guardado"><span style="width:${percent}%"></span></div><div class="household-bucket-details"><span>${financeMoney(saved)} guardados</span><b>${missing?`Faltam ${financeMoney(missing)}`:'Meta atingida'}</b></div><form class="savings-goal-deposit" data-savings-goal-form="${escapeHTML(goal.id)}"><label class="sr-only" for="savingsDeposit-${escapeHTML(goal.id)}">Adicionar à meta ${escapeHTML(goal.name)}</label><input id="savingsDeposit-${escapeHTML(goal.id)}" name="amount" type="number" min="0.01" step="0.01" inputmode="decimal" placeholder="Valor do depósito" aria-label="Valor do depósito para ${escapeHTML(goal.name)}"><button class="household-bucket-toggle" type="button" data-savings-goal-deposit="${escapeHTML(goal.id)}">Guardar</button></form><form class="savings-goal-deposit savings-goal-withdraw" data-savings-goal-withdraw-form="${escapeHTML(goal.id)}"><label class="sr-only" for="savingsWithdraw-${escapeHTML(goal.id)}">Retirar da meta ${escapeHTML(goal.name)}</label><input id="savingsWithdraw-${escapeHTML(goal.id)}" name="amount" type="number" min="0.01" max="${saved.toFixed(2)}" step="0.01" inputmode="decimal" placeholder="Valor para retirar" aria-label="Valor para retirar da meta ${escapeHTML(goal.name)}"><button class="household-bucket-toggle" type="button" data-savings-goal-withdraw="${escapeHTML(goal.id)}">Retirar</button></form></article>`;}).join(''));
   }
   async function saveSavingsGoalDeposit(form){if(!form)return;const goal=(userSettings.savingsGoals||[]).find(item=>item.id===form.dataset.savingsGoalForm),input=form.elements.namedItem('amount'),amount=Number(input?.value);if(!goal||!Number.isFinite(amount)||amount<=0){showToast('Informe um depósito maior que zero.');return;}const now=nowISO();goal.savedAmount=Math.round((goal.savedAmount+amount)*100)/100;goal.updatedAt=now;saveUserSettings(false);renderHouseholdBuckets();if(session?.user?.id&&CLOUD_READY){const ok=await syncCloudAndWait();showToast(ok?`${financeMoney(amount)} adicionados à meta “${goal.name}”. Total: ${financeMoney(goal.savedAmount)}.`:`Depósito salvo neste aparelho; sincronização pendente. Total: ${financeMoney(goal.savedAmount)}.`);}else showToast(`${financeMoney(amount)} adicionados à meta “${goal.name}”. Total: ${financeMoney(goal.savedAmount)}.`);}
   async function withdrawSavingsGoal(form){if(!form)return;const goal=(userSettings.savingsGoals||[]).find(item=>item.id===form.dataset.savingsGoalWithdrawForm),input=form.elements.namedItem('amount'),amount=Math.round(Number(input?.value)*100)/100,current=Math.round((Number(goal?.savedAmount)||0)*100)/100;if(!goal||!Number.isFinite(amount)||amount<=0){showToast('Informe um valor de retirada maior que zero.');return;}if(amount>current){showToast(`A retirada não pode passar do saldo guardado (${financeMoney(current)}).`);return;}goal.savedAmount=Math.round((current-amount)*100)/100;goal.updatedAt=nowISO();saveUserSettings(false);renderHouseholdBuckets();if(session?.user?.id&&CLOUD_READY){const ok=await syncCloudAndWait();showToast(ok?`${financeMoney(amount)} retirados da meta “${goal.name}”. Saldo: ${financeMoney(goal.savedAmount)}.`:`Retirada salva neste aparelho; sincronização pendente. Saldo: ${financeMoney(goal.savedAmount)}.`);}else showToast(`${financeMoney(amount)} retirados da meta “${goal.name}”. Saldo: ${financeMoney(goal.savedAmount)}.`);}
+  function openHouseholdBillEditor(billId='') {
+    const form=$('householdBillForm'),dialog=$('householdBillDialog'),bill=userSettings.householdBills.find(item=>item.id===String(billId));if(!form||!dialog)return;if(billId&&!bill){showToast('Esta conta não está mais configurada.');return;}form.reset();$('householdBillEditId').value=bill?.id||'';$('householdBillDialogTitle').textContent=bill?'Editar conta fixa':'Nova conta fixa';$('householdBillTitle').value=bill?.title||'';$('householdBillDay').value=bill?.day??'';$('householdBillAmount').value=bill?.amount??'';showAppDialog(dialog);$('householdBillTitle').focus();
+  }
+  async function saveHouseholdBill(form) {
+    const id=String($('householdBillEditId').value||''),title=String($('householdBillTitle').value||'').trim(),day=Number($('householdBillDay').value),amountRaw=Number($('householdBillAmount').value),amount=Math.round(amountRaw*100)/100,existing=userSettings.householdBills.find(item=>item.id===id);
+    if(!title||title.length>100){showToast('Informe um nome de até 100 caracteres.');return;}if(!Number.isInteger(day)||day<1||day>31){showToast('O vencimento deve ser um dia entre 1 e 31.');return;}if(!Number.isFinite(amountRaw)||amount<=0||amount>1000000000){showToast('Informe um valor maior que zero, até R$ 1 bilhão.');return;}if(id&&!existing){showToast('A conta foi removida; atualize a tela antes de salvar.');return;}
+    const bill=existing?{...existing,title,day,amount}:{id:makeId().toLowerCase(),title,day,amount},rows=existing?userSettings.householdBills.map(item=>item.id===id?bill:item):[...userSettings.householdBills,bill];userSettings.householdBills=normalizeHouseholdBills(rows);saveUserSettings(false,true);$('householdBillDialog').close();renderFinancePage();
+    const ok=session?.user?.id&&CLOUD_READY?await syncCloudAndWait():true;showToast(ok?(existing?'Conta fixa atualizada.':'Conta fixa criada.'):'Salva neste aparelho; sincronização pendente.');
+  }
+  async function deleteHouseholdBill(billId) {
+    const id=String(billId||''),bill=userSettings.householdBills.find(item=>item.id===id);if(!bill)return;if(currentHouseholdBillStates()[id]?.paid){showToast('Não dá para excluir uma conta marcada como paga neste mês. Desmarque o pagamento primeiro; os históricos anteriores serão mantidos.');return;}if(!window.confirm(`Excluir “${bill.title}” da lista de contas fixas? O saldo e o histórico mensal não serão alterados.`))return;userSettings.householdBills=userSettings.householdBills.filter(item=>item.id!==id);saveUserSettings(false,true);renderFinancePage();const ok=session?.user?.id&&CLOUD_READY?await syncCloudAndWait():true;showToast(ok?'Conta fixa excluída; saldo e histórico preservados.':'Excluída neste aparelho; sincronização pendente.');
+  }
   function openHouseholdPaymentDialog(billId) {
-    const bill=HOUSEHOLD_BILLS.find(item=>item.id===String(billId)),dialog=$('householdPaymentDialog');if(!bill||!dialog)return;
+    const bill=userSettings.householdBills.find(item=>item.id===String(billId)),dialog=$('householdPaymentDialog');if(!bill||!dialog)return;
     const cashbox=Math.max(0,Number(financeState.cashboxAmount)||0),deduct=Math.min(cashbox,bill.amount),button=$('householdPaymentDeductBtn');
     dialog.dataset.billId=bill.id;$('householdPaymentPrompt').textContent=`Posso tirar ${financeMoney(bill.amount)} da Caixinha? Há ${financeMoney(cashbox)} guardados; se o saldo for menor, desconto apenas o valor disponível. Se esta conta foi paga com outro dinheiro, escolha “Paga sem descontar”.`;
     button.disabled=deduct<=0;button.textContent=deduct<=0?'Sem saldo para descontar':deduct<bill.amount?`Descontar ${financeMoney(deduct)} disponível`:`Sim, descontar ${financeMoney(deduct)}`;
     showAppDialog(dialog);
   }
   async function completeHouseholdBillPayment(deductCashbox) {
-    const dialog=$('householdPaymentDialog'),bill=HOUSEHOLD_BILLS.find(item=>item.id===dialog.dataset.billId);if(!bill){if(dialog.open)dialog.close();return;}
+    const dialog=$('householdPaymentDialog'),bill=userSettings.householdBills.find(item=>item.id===dialog.dataset.billId);if(!bill){if(dialog.open)dialog.close();return;}
     const prior=currentHouseholdBillStates()[bill.id];if(prior?.paid){dialog.close();return;}
     const cashbox=Math.max(0,Number(financeState.cashboxAmount)||0),deductedAmount=deductCashbox?Math.min(cashbox,bill.amount):0,now=nowISO();
     if(deductedAmount)setHouseholdCashboxAmount(cashbox-deductedAmount);
@@ -1557,7 +1647,7 @@
     else showToast(deductedAmount?`${bill.title} paga; ${financeMoney(deductedAmount)} descontados da Caixinha.`:`${bill.title} marcada como paga; saldo da Caixinha mantido.`);
   }
   async function toggleHouseholdBillPaid(billId) {
-    const bill=HOUSEHOLD_BILLS.find(item=>item.id===String(billId));if(!bill)return;
+    const bill=userSettings.householdBills.find(item=>item.id===String(billId));if(!bill)return;
     const prior=currentHouseholdBillStates()[bill.id];
     if(!prior?.paid){openHouseholdPaymentDialog(bill.id);return;}
     const restore=Math.max(0,Number(prior.deductedAmount)||0),question=restore?`Marcar “${bill.title}” como não paga e devolver ${financeMoney(restore)} à Caixinha?`:`Marcar “${bill.title}” como não paga?`;
@@ -2760,7 +2850,7 @@
   }
   function tagToRow(tag) { return {owner_id:session.user.id,id:tag.id,name:tag.name,color:tag.color,created_at:tag.createdAt,updated_at:tag.updatedAt,deleted_at:tag.deletedAt,planner_version:1}; }
   function rowToTag(row) { return normalizeTag({id:row.id,name:row.name,color:row.color,createdAt:row.created_at,updatedAt:row.updated_at || row.created_at,deletedAt:row.deleted_at}); }
-  function settingsToRow() { return {owner_id:session.user.id,data:userSettings,updated_at:userSettings.updatedAt,planner_version:1}; }
+  function settingsToRow() { if(!session?.user?.id||String(session.user.id)!==householdBillScopeOwner||!householdBillScopeReady)throw new Error('Isolamento local das contas fixas não está pronto.');return {owner_id:session.user.id,data:userSettings,updated_at:userSettings.updatedAt,planner_version:1}; }
   function rowToSettings(row) { return normalizeUserSettings({...row.data,updatedAt:row.updated_at||row.data?.updatedAt}); }
   function privateVaultToRow() {
     if(!privateVault||privateVault.ownerId&&privateVault.ownerId!==session.user.id)return null;
@@ -2800,6 +2890,7 @@
     }catch{stopRealtimeSync();}
   }
   async function refreshRealtimeSnapshot(){
+    if(session?.user?.id&&String(session.user.id)!==householdBillScopeOwner)return false;
     if(realtimePullInFlight||!session?.user?.id||!CLOUD_READY||authBusy||taskDialogDirty||$('taskDialog')?.open||$('noteDialog')?.open||$('financeDialog')?.open){if(session?.user?.id)setTimeout(scheduleRealtimeRefresh,700);return false;}
     realtimePullInFlight=true;
     try{
@@ -2811,10 +2902,10 @@
       if(remoteState)financeState=normalizeFinanceState({accountBalance:remoteState.accountBalance??financeState.accountBalance,balanceUpdatedAt:remoteState.balanceUpdatedAt||financeState.balanceUpdatedAt,cashboxAmount:remoteCashboxAt>=localCashboxAt?remoteState.cashboxAmount:financeState.cashboxAmount,cashboxUpdatedAt:remoteCashboxAt>=localCashboxAt?remoteState.cashboxUpdatedAt:financeState.cashboxUpdatedAt,updatedAt:remoteState.updatedAt||financeState.updatedAt});
       bankTransactions=mergeBankTransactions(bankTransactions,bankRows);
       const pendingBankLabels=bankTransactions.some(item=>item.displayName&&item.updatedAt&&(!bankRows.some(row=>row.transaction_key===item.transactionKey&&row.display_name===item.displayName)&&(Date.parse(item.updatedAt)||0)>=(Date.now()-5*60*1000)));if(pendingBankLabels)await syncLocalBankDisplayNames(bankRows);
-      const remoteSettingsRow=settingRows.find(row=>row.owner_id===session.user.id),remoteSettings=remoteSettingsRow?rowToSettings(remoteSettingsRow):null;if(remoteSettings){const remoteWins=Date.parse(remoteSettings.updatedAt)>=Date.parse(userSettings.updatedAt||''),mergedEvents=mergeCalendarEventCompletions(userSettings.calendarEventCompletions,remoteSettings.calendarEventCompletions);userSettings=normalizeUserSettings({... (remoteWins?remoteSettings:userSettings),calendarEventCompletions:mergedEvents});applyTheme();if(JSON.stringify(mergedEvents)!==JSON.stringify(remoteSettings.calendarEventCompletions||{}))scheduleSync();}
-      const remoteVaultRow=vaultRows.find(row=>row.owner_id===session.user.id),remoteVault=remoteVaultRow?rowToPrivateVault(remoteVaultRow):null;if(remoteVault&&(!privateVault||remoteVault.ownerId===session.user.id&&Date.parse(remoteVault.updatedAt)>=Date.parse(privateVault.updatedAt||'')))privateVault=remoteVault;
+      const remoteSettingsRow=settingRows.find(row=>row.owner_id===session.user.id),remoteSettings=remoteSettingsRow?rowToSettings(remoteSettingsRow):null;if(remoteSettings){if(!Object.prototype.hasOwnProperty.call(remoteSettingsRow.data&&typeof remoteSettingsRow.data==='object'?remoteSettingsRow.data:{},'householdBills'))remoteSettings.householdBills=normalizeHouseholdBills(userSettings.householdBills);const remoteWins=Date.parse(remoteSettings.updatedAt)>=Date.parse(userSettings.updatedAt||''),mergedEvents=mergeCalendarEventCompletions(userSettings.calendarEventCompletions,remoteSettings.calendarEventCompletions);userSettings=normalizeUserSettings({... (remoteWins?remoteSettings:userSettings),calendarEventCompletions:mergedEvents});applyTheme();if(JSON.stringify(mergedEvents)!==JSON.stringify(remoteSettings.calendarEventCompletions||{}))scheduleSync();}
+      applyRemoteHouseholdBillScope(remoteSettingsRow);const remoteVaultRow=vaultRows.find(row=>row.owner_id===session.user.id),remoteVault=remoteVaultRow?rowToPrivateVault(remoteVaultRow):null;if(remoteVault&&(!privateVault||remoteVault.ownerId===session.user.id&&Date.parse(remoteVault.updatedAt)>=Date.parse(privateVault.updatedAt||'')))privateVault=remoteVault;
       privateCipherRows=mergeById(privateCipherRows,privateRows.map(rowToPrivateNote).filter(Boolean)).map(normalizePrivateRow).filter(Boolean);
-      localStorage.setItem(TASKS_KEY,JSON.stringify(tasks));localStorage.setItem(NOTES_KEY,JSON.stringify(notes));localStorage.setItem(LOGS_KEY,JSON.stringify(logs));localStorage.setItem(FINANCE_KEY,JSON.stringify(finances));localStorage.setItem(FINANCE_STATE_KEY,JSON.stringify(financeState));localStorage.setItem(BANK_TRANSACTIONS_KEY,JSON.stringify(bankTransactions));localStorage.setItem(TAGS_KEY,JSON.stringify(tags));localStorage.setItem(USER_SETTINGS_KEY,JSON.stringify(userSettings));localStorage.setItem(PRIVATE_ROWS_KEY,JSON.stringify(privateCipherRows));if(privateVault)localStorage.setItem(PRIVATE_VAULT_KEY,JSON.stringify(privateVault));
+      localStorage.setItem(TASKS_KEY,JSON.stringify(tasks));localStorage.setItem(NOTES_KEY,JSON.stringify(notes));localStorage.setItem(LOGS_KEY,JSON.stringify(logs));localStorage.setItem(FINANCE_KEY,JSON.stringify(finances));localStorage.setItem(FINANCE_STATE_KEY,JSON.stringify(financeState));localStorage.setItem(BANK_TRANSACTIONS_KEY,JSON.stringify(bankTransactions));localStorage.setItem(TAGS_KEY,JSON.stringify(tags));persistUserSettingsLocal();localStorage.setItem(PRIVATE_ROWS_KEY,JSON.stringify(privateCipherRows));if(privateVault)localStorage.setItem(PRIVATE_VAULT_KEY,JSON.stringify(privateVault));
       if(privateNotesUnlocked&&privateCryptoKey)setDecryptedVaultItems(await loadDecryptedPrivateNotes());renderAll();if($('financeSummaryDialog')?.open)renderFinanceSummaryDialog(financeSummaryDialogMonth);updateAuthUI();return true;
     }catch{return false;}finally{realtimePullInFlight=false;}
   }
@@ -2833,6 +2924,9 @@
     }catch{return false;}
   }
   async function loadCloudData() {
+    if(!session?.user?.id)return false;
+    activateHouseholdBillScope(session.user.id);
+    if(String(session.user.id)!==householdBillScopeOwner)return false;
     const localTasks=tasks.map(task=>({...task})),localNotes=notes.map(note=>({...note})),localLogs=logs.map(log=>({...log})),localFinances=finances.map(entry=>({...entry})),localFinanceState=normalizeFinanceState({...financeState}),localTags=tags.map(tag=>({...tag})),localSettings={...userSettings},localVault=privateVault?{...privateVault}:null,localPrivateRows=privateCipherRows.map(row=>({...row}));
     const [remoteTaskRows,remoteNoteRows,remoteLogRows,remoteFinanceRows,remoteFinanceStateRows,remoteBankRows,remoteTagRows,remoteSettingRows,remoteVaultRows,remotePrivateRows]=await Promise.all([
       fetchAll(`nmm_tasks?select=*&planner_version=eq.1&created_at=gte.${encodeURIComponent(RESET_CUTOFF)}`),
@@ -2846,7 +2940,7 @@
       fetchAll('nmm_private_vaults?select=*&planner_version=eq.1'),
       fetchAll('nmm_private_notes?select=*&planner_version=eq.1')
     ]);
-    const remoteTasks=remoteTaskRows.map(rowToTask).filter(Boolean),remoteNotes=remoteNoteRows.map(rowToNote).filter(Boolean),remoteLogs=remoteLogRows.map(rowToLog).filter(Boolean),remoteFinances=remoteFinanceRows.map(rowToFinance).filter(Boolean),remoteFinanceStateRow=remoteFinanceStateRows.find(row=>row.owner_id===session.user.id)||remoteFinanceStateRows[0]||null,remoteFinanceState=remoteFinanceStateRow?rowToFinanceState(remoteFinanceStateRow):null,remoteBank=remoteBankRows.map(normalizeBankTransaction).filter(Boolean),remoteTags=remoteTagRows.map(rowToTag).filter(Boolean),remoteSettings=remoteSettingRows.length?rowToSettings(remoteSettingRows[0]):null,remoteVault=remoteVaultRows.length?rowToPrivateVault(remoteVaultRows[0]):null,remotePrivateNotes=remotePrivateRows.map(rowToPrivateNote).filter(Boolean);
+    const remoteTasks=remoteTaskRows.map(rowToTask).filter(Boolean),remoteNotes=remoteNoteRows.map(rowToNote).filter(Boolean),remoteLogs=remoteLogRows.map(rowToLog).filter(Boolean),remoteFinances=remoteFinanceRows.map(rowToFinance).filter(Boolean),remoteFinanceStateRow=remoteFinanceStateRows.find(row=>row.owner_id===session.user.id)||remoteFinanceStateRows[0]||null,remoteFinanceState=remoteFinanceStateRow?rowToFinanceState(remoteFinanceStateRow):null,remoteBank=remoteBankRows.map(normalizeBankTransaction).filter(Boolean),remoteTags=remoteTagRows.map(rowToTag).filter(Boolean),remoteSettingsRow=remoteSettingRows.find(row=>row.owner_id===session.user.id)||null,remoteSettings=remoteSettingsRow?rowToSettings(remoteSettingsRow):null,remoteVault=remoteVaultRows.length?rowToPrivateVault(remoteVaultRows[0]):null,remotePrivateNotes=remotePrivateRows.map(rowToPrivateNote).filter(Boolean);
     const localCashboxIsNewer=(Date.parse(localFinanceState.cashboxUpdatedAt)||0)>(Date.parse(remoteFinanceState?.cashboxUpdatedAt||'')||0);
     tags=ensureDefaultTags(mergeById(localTags,remoteTags).map(normalizeTag).filter(Boolean));
     prunePageFilters();
@@ -2861,8 +2955,8 @@
     finances=mergeById(localFinances,remoteFinances).map(normalizeFinanceEntry).filter(Boolean);
     financeState=normalizeFinanceState({accountBalance:remoteFinanceState?.accountBalance??localFinanceState.accountBalance,balanceUpdatedAt:remoteFinanceState?.balanceUpdatedAt||localFinanceState.balanceUpdatedAt,cashboxAmount:localCashboxIsNewer?localFinanceState.cashboxAmount:(remoteFinanceState?remoteFinanceState.cashboxAmount:localFinanceState.cashboxAmount),cashboxUpdatedAt:localCashboxIsNewer?localFinanceState.cashboxUpdatedAt:(remoteFinanceState?remoteFinanceState.cashboxUpdatedAt:localFinanceState.cashboxUpdatedAt),updatedAt:remoteFinanceState?.updatedAt||localFinanceState.updatedAt});
     localStorage.setItem(TASKS_KEY,JSON.stringify(tasks));localStorage.setItem(NOTES_KEY,JSON.stringify(notes));localStorage.setItem(LOGS_KEY,JSON.stringify(logs));localStorage.setItem(FINANCE_KEY,JSON.stringify(finances));localStorage.setItem(FINANCE_STATE_KEY,JSON.stringify(financeState));
-    const selectedSettings=remoteSettings&&Date.parse(remoteSettings.updatedAt)>=Date.parse(localSettings.updatedAt)?remoteSettings:normalizeUserSettings(localSettings),mergedEventCompletions=mergeCalendarEventCompletions(localSettings.calendarEventCompletions,remoteSettings?.calendarEventCompletions),mergedEventDismissals=mergeCalendarEventStates(localSettings.calendarEventDismissals,remoteSettings?.calendarEventDismissals);userSettings=normalizeUserSettings({...selectedSettings,calendarEventCompletions:mergedEventCompletions,calendarEventDismissals:mergedEventDismissals});applyTheme();
-    localStorage.setItem(USER_SETTINGS_KEY,JSON.stringify(userSettings));
+    const selectedSettings=remoteSettings&&Date.parse(remoteSettings.updatedAt)>=Date.parse(localSettings.updatedAt)?remoteSettings:normalizeUserSettings(localSettings),mergedEventCompletions=mergeCalendarEventCompletions(localSettings.calendarEventCompletions,remoteSettings?.calendarEventCompletions),mergedEventDismissals=mergeCalendarEventStates(localSettings.calendarEventDismissals,remoteSettings?.calendarEventDismissals);userSettings=normalizeUserSettings({...selectedSettings,calendarEventCompletions:mergedEventCompletions,calendarEventDismissals:mergedEventDismissals});applyRemoteHouseholdBillScope(remoteSettingsRow);applyTheme();
+    persistUserSettingsLocal();
     const foreignLocalVault=localVault?.ownerId&&localVault.ownerId!==session.user.id;
     privateVault=foreignLocalVault?localVault:(remoteVault&&(!localVault||Date.parse(remoteVault.updatedAt)>=Date.parse(localVault.updatedAt))?remoteVault:localVault);
     if(privateVault&&!privateVault.ownerId&&!foreignLocalVault)privateVault.ownerId=session.user.id;
@@ -2894,6 +2988,7 @@
   }
   async function syncCloud() {
     if (!session?.user?.id) {setAuthMessage('Entre na sua conta para sincronizar. Seus dados permanecem neste aparelho.',true);return false;}
+    if(String(session.user.id)!==householdBillScopeOwner||!householdBillScopeReady){setAuthMessage('A sincronização aguardará a confirmação do escopo desta conta.',true);return false;}
     if (syncInFlight) { syncQueued=true; return true; }
     syncInFlight=true;let syncStage='autenticação/sessão';
     try {
@@ -2906,15 +3001,15 @@
         syncStage='notas';const noteRows=notes.map(noteToRow);
         syncStage='logs';const logRows=logs.map(logToRow);
         syncStage='finanças';const financeRows=finances.map(financeToRow);syncStage='extrato Banco Jota';const bankRows=bankTransactions.map(normalizeBankTransaction).filter(Boolean).map(bankTransactionToRow);
-        syncStage='configurações';const remoteSettingsRows=await fetchAll(`nmm_user_settings?select=*&owner_id=eq.${encodeURIComponent(session.user.id)}&planner_version=eq.1`),remoteSettingsRow=remoteSettingsRows.find(row=>row.owner_id===session.user.id),remoteSettings=remoteSettingsRow?rowToSettings(remoteSettingsRow):null;if(remoteSettings){const mergedEvents=mergeCalendarEventCompletions(userSettings.calendarEventCompletions,remoteSettings.calendarEventCompletions),mergedDismissals=mergeCalendarEventStates(userSettings.calendarEventDismissals,remoteSettings.calendarEventDismissals);if(JSON.stringify(mergedEvents)!==JSON.stringify(userSettings.calendarEventCompletions)||JSON.stringify(mergedDismissals)!==JSON.stringify(userSettings.calendarEventDismissals)){userSettings=normalizeUserSettings({...userSettings,calendarEventCompletions:mergedEvents,calendarEventDismissals:mergedDismissals,updatedAt:nowISO()});localStorage.setItem(USER_SETTINGS_KEY,JSON.stringify(userSettings));}}
-        const settingsRow=settingsToRow(),vaultRow=privateVaultToRow(),canSyncPrivate=Boolean(privateVault)&&(!privateVault.ownerId||privateVault.ownerId===session.user.id),privateRows=canSyncPrivate?privateCipherRows.map(privateRowToRow):[];
+        syncStage='configurações';const remoteSettingsRows=await fetchAll(`nmm_user_settings?select=*&owner_id=eq.${encodeURIComponent(session.user.id)}&planner_version=eq.1`),remoteSettingsRow=remoteSettingsRows.find(row=>row.owner_id===session.user.id),remoteSettings=remoteSettingsRow?rowToSettings(remoteSettingsRow):null;reconcileHouseholdBillsForCloudSync(remoteSettingsRow);if(remoteSettings){const mergedEvents=mergeCalendarEventCompletions(userSettings.calendarEventCompletions,remoteSettings.calendarEventCompletions),mergedDismissals=mergeCalendarEventStates(userSettings.calendarEventDismissals,remoteSettings.calendarEventDismissals);if(JSON.stringify(mergedEvents)!==JSON.stringify(userSettings.calendarEventCompletions)||JSON.stringify(mergedDismissals)!==JSON.stringify(userSettings.calendarEventDismissals)){userSettings=normalizeUserSettings({...userSettings,calendarEventCompletions:mergedEvents,calendarEventDismissals:mergedDismissals,updatedAt:nowISO()});persistUserSettingsLocal();}}
+        const settingsSyncAt=new Date(Math.max(Date.now(),(Date.parse(remoteSettingsRow?.updated_at||'')||0)+1)).toISOString();userSettings=normalizeUserSettings({...userSettings,updatedAt:settingsSyncAt});persistUserSettingsLocal();const settingsRow=settingsToRow(),settingsWrite=settingsWriteRequest(remoteSettingsRow),vaultRow=privateVaultToRow(),canSyncPrivate=Boolean(privateVault)&&(!privateVault.ownerId||privateVault.ownerId===session.user.id),privateRows=canSyncPrivate?privateCipherRows.map(privateRowToRow):[];
         if (tagRows.length) {syncStage='tags';await cloudRequest('nmm_tags?on_conflict=owner_id,id',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(tagRows)});}
         if (taskRows.length) {syncStage='tarefas';await cloudRequest('nmm_tasks?on_conflict=id',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(taskRows)});}
         if (noteRows.length) {syncStage='notas';await cloudRequest('nmm_notes?on_conflict=id',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(noteRows)});}
         if (logRows.length) {syncStage='logs';await cloudRequest('nmm_logs?on_conflict=id',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(logRows)});}
         if (financeRows.length) {syncStage='finanças';await cloudRequest('nmm_finance_entries?on_conflict=id',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(financeRows)});}
         if (bankRows.length) {syncStage='extrato Banco Jota';await cloudRequest('nmm_bank_transactions?on_conflict=owner_id,transaction_key',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(bankRows)});}
-        syncStage='configurações';await cloudRequest('nmm_user_settings?on_conflict=owner_id',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(settingsRow)});
+        syncStage='configurações';const writtenSettings=await cloudRequest(settingsWrite.path,{method:settingsWrite.method,headers:settingsWrite.headers,body:JSON.stringify(settingsRow)});if(!Array.isArray(writtenSettings)||!writtenSettings.length)throw new Error('As configurações mudaram em outro dispositivo durante a sincronização; nenhuma versão concorrente foi sobrescrita. Sincronize novamente.');
         if(vaultRow){syncStage='cofre privado';await cloudRequest('nmm_private_vaults?on_conflict=owner_id',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(vaultRow)});}
         if(privateRows.length){syncStage='notas privadas';await cloudRequest('nmm_private_notes?on_conflict=id',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(privateRows)});}
         syncStatus=`Sincronizado · ${new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})}`;
@@ -2967,7 +3062,7 @@
     if(privateNotesUnlocked&&!await lockPrivateNotes()){showToast('Não consegui salvar a edição privada; você continua conectado.');return;}
     authBusy=true; updateAuthUI();
     try { await fetch(`${CLOUD.url}/auth/v1/logout`,{method:'POST',headers:authHeaders({Authorization:`Bearer ${session.access_token}`})}); } catch {}
-    stopRealtimeSync();session=null; localStorage.removeItem(SESSION_KEY); syncStatus=''; authBusy=false;
+    stopRealtimeSync();activateHouseholdBillScope('');session=null; localStorage.removeItem(SESSION_KEY); syncStatus=''; authBusy=false;renderFinancePage();
     setAuthMessage('Você saiu. Os dados continuam neste aparelho e na conta.'); updateAuthUI();
   }
   async function refreshTasksFromCloud() {
@@ -3252,8 +3347,11 @@
   $('closeFinanceSummaryDialog').addEventListener('click',()=>$('financeSummaryDialog').close());$('financeSummaryPrevMonth')?.addEventListener('click',()=>shiftFinanceSummaryMonth(-1));$('financeSummaryNextMonth')?.addEventListener('click',()=>shiftFinanceSummaryMonth(1));
   $('financeUpcomingList').addEventListener('click',handleFinanceClick);
   $('plannerUpcomingIncomeList').addEventListener('click',handleFinanceClick);
-  $('householdBucketsGrid').addEventListener('click',event=>{const button=event.target.closest('[data-household-bill-toggle]');if(button){void toggleHouseholdBillPaid(button.dataset.householdBillToggle);return;}const deposit=event.target.closest('[data-savings-goal-deposit]');if(deposit)void saveSavingsGoalDeposit(deposit.closest('[data-savings-goal-form]'));const withdrawal=event.target.closest('[data-savings-goal-withdraw]');if(withdrawal)void withdrawSavingsGoal(withdrawal.closest('[data-savings-goal-withdraw-form]'));});
+  $('householdBucketsGrid').addEventListener('click',event=>{const edit=event.target.closest('[data-household-bill-edit]');if(edit){openHouseholdBillEditor(edit.dataset.householdBillEdit);return;}const remove=event.target.closest('[data-household-bill-delete]');if(remove){void deleteHouseholdBill(remove.dataset.householdBillDelete);return;}const button=event.target.closest('[data-household-bill-toggle]');if(button){void toggleHouseholdBillPaid(button.dataset.householdBillToggle);return;}const deposit=event.target.closest('[data-savings-goal-deposit]');if(deposit)void saveSavingsGoalDeposit(deposit.closest('[data-savings-goal-form]'));const withdrawal=event.target.closest('[data-savings-goal-withdraw]');if(withdrawal)void withdrawSavingsGoal(withdrawal.closest('[data-savings-goal-withdraw-form]'));});
   $('householdBucketsGrid').addEventListener('submit',event=>{const form=event.target.closest('[data-savings-goal-form]');if(form){event.preventDefault();void saveSavingsGoalDeposit(form);return;}const withdrawal=event.target.closest('[data-savings-goal-withdraw-form]');if(withdrawal){event.preventDefault();void withdrawSavingsGoal(withdrawal);}});
+  $('householdBillAddBtn').addEventListener('click',()=>openHouseholdBillEditor());
+  $('householdBillForm').addEventListener('submit',event=>{event.preventDefault();void saveHouseholdBill(event.currentTarget);});
+  $('closeHouseholdBillDialog').addEventListener('click',()=>$('householdBillDialog').close());
   $('householdPaymentDeductBtn').addEventListener('click',()=>{void completeHouseholdBillPayment(true);});
   $('householdPaymentKeepBtn').addEventListener('click',()=>{void completeHouseholdBillPayment(false);});
   $('closeHouseholdPaymentDialog').addEventListener('click',()=>$('householdPaymentDialog').close());
